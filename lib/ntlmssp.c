@@ -622,6 +622,12 @@ encode_ntlm_auth(struct smb2_context *smb2, time_t ti,
         uint32_t server_neg_flags;
         unsigned char key_exch[SMB2_KEY_SIZE];
         uint8_t anonymous = 0;
+        /* CalibReader: a user name with NO password is a GUEST logon, not an
+         * anonymous one — keep the user/domain/workstation fields and do not
+         * set NTLMSSP_NEGOTIATE_ANONYMOUS. Samba maps that to its guest
+         * account with the share's write rights (what macOS and Android's
+         * smb_connect send); a true anonymous session gets a read-only guest. */
+        uint8_t guest = 0;
 
         tv.tv_sec = ti;
         tv.tv_usec = 0;
@@ -641,6 +647,7 @@ encode_ntlm_auth(struct smb2_context *smb2, time_t ti,
 
         if (auth_data->password == NULL) {
                 anonymous = 1;
+                guest = (auth_data->user != NULL && auth_data->user[0] != '\0');
                 goto encode;
         }
         /*
@@ -723,7 +730,7 @@ encode_ntlm_auth(struct smb2_context *smb2, time_t ti,
         encoder(&u32, 4, auth_data);
 
         /* domain name fields */
-        if (!anonymous && auth_data->domain) {
+        if ((!anonymous || guest) && auth_data->domain) {
                 utf16_domain = smb2_utf8_to_utf16(auth_data->domain);
                 if (utf16_domain == NULL) {
                         goto finished;
@@ -740,7 +747,7 @@ encode_ntlm_auth(struct smb2_context *smb2, time_t ti,
         }
 
         /* user name fields */
-        if (!anonymous) {
+        if (!anonymous || guest) {
                 utf16_user = smb2_utf8_to_utf16(auth_data->user);
                 if (utf16_user == NULL) {
                         goto finished;
@@ -757,7 +764,7 @@ encode_ntlm_auth(struct smb2_context *smb2, time_t ti,
         }
 
         /* workstation name fields */
-        if (!anonymous && auth_data->workstation) {
+        if ((!anonymous || guest) && auth_data->workstation) {
                 utf16_workstation = smb2_utf8_to_utf16(auth_data->workstation);
                 if (utf16_workstation == NULL) {
                         goto finished;
@@ -785,10 +792,12 @@ encode_ntlm_auth(struct smb2_context *smb2, time_t ti,
                 NTLMSSP_NEGOTIATE_SIGN|
                 NTLMSSP_REQUEST_TARGET|NTLMSSP_NEGOTIATE_OEM|
                 NTLMSSP_NEGOTIATE_UNICODE;
-        if (anonymous)
-                u32 |= NTLMSSP_NEGOTIATE_ANONYMOUS;
-        else
+        if (anonymous) {
+                if (!guest)
+                        u32 |= NTLMSSP_NEGOTIATE_ANONYMOUS;
+        } else {
                 u32 |= NTLMSSP_NEGOTIATE_SEAL;
+        }
 
         u32 = htole32(u32);
         encoder(&u32, 4, auth_data);
