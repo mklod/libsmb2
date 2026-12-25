@@ -83,6 +83,22 @@
  */
 static struct smb2_context *active_contexts;
 
+/* Contexts are created and destroyed on several threads at once, and
+ * SMB2_LIST_REMOVE moves the list head while it walks. Held only around the
+ * list itself: never during a callback or a socket call, and never nested.
+ * smb2_serve_port() walks the list without it, as it runs callbacks and
+ * destroys contexts on the way: do not mix it with contexts on other threads.
+ */
+#ifdef __APPLE__
+#include <pthread.h>
+static pthread_mutex_t active_contexts_mutex = PTHREAD_MUTEX_INITIALIZER;
+#define ACTIVE_CONTEXTS_LOCK()   pthread_mutex_lock(&active_contexts_mutex)
+#define ACTIVE_CONTEXTS_UNLOCK() pthread_mutex_unlock(&active_contexts_mutex)
+#else
+#define ACTIVE_CONTEXTS_LOCK()
+#define ACTIVE_CONTEXTS_UNLOCK()
+#endif
+
 static int
 smb2_parse_args(struct smb2_context *smb2, const char *args)
 {
@@ -302,7 +318,9 @@ struct smb2_context *smb2_init_context(void)
 
         smb2->session_key = NULL;
 
+        ACTIVE_CONTEXTS_LOCK();
         SMB2_LIST_ADD(&active_contexts, smb2);
+        ACTIVE_CONTEXTS_UNLOCK();
 
         return smb2;
 }
@@ -382,7 +400,9 @@ void smb2_destroy_context(struct smb2_context *smb2)
             free_c_data(smb2, smb2->connect_data);  /* sets smb2->connect_data to NULL */
         }
 
+        ACTIVE_CONTEXTS_LOCK();
         SMB2_LIST_REMOVE(&active_contexts, smb2);
+        ACTIVE_CONTEXTS_UNLOCK();
         free(smb2);
 }
 
@@ -393,15 +413,18 @@ struct smb2_context *smb2_active_contexts(void)
 
 int smb2_context_active(struct smb2_context *smb2)
 {
-        struct smb2_context *context = active_contexts;
+        struct smb2_context *context;
+        int active = 0;
 
-        while (context) {
+        ACTIVE_CONTEXTS_LOCK();
+        for (context = active_contexts; context; context = context->next) {
                 if (smb2 == context) {
-                        return 1;
+                        active = 1;
+                        break;
                 }
-                context = context->next;
         }
-        return 0;
+        ACTIVE_CONTEXTS_UNLOCK();
+        return active;
 }
 
 void smb2_free_iovector(struct smb2_context *smb2, struct smb2_io_vectors *v)
